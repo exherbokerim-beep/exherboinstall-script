@@ -1,0 +1,704 @@
+#!/bin/sh
+# exherboinstall - TUI installer for Exherbo Linux
+# POSIX sh + dialog. Run as root from a live Linux environment with network.
+#
+# NOTE: package names / options for Exherbo are best-effort. The chroot part
+# tries several candidate names and only warns when something is missing, but
+# test it in a VM first and read the log: /tmp/exherboinstall.log
+
+set -u
+
+TARGET=/mnt/exherbo
+TMP=$(mktemp -d /tmp/exherboinstall.XXXXXX)
+LOG=/tmp/exherboinstall.log
+OUT=$TMP/out
+BT="exherboinstall - Exherbo Linux installer"
+STAGE_BASE="https://stages.exherbolinux.org"
+
+trap 'rm -rf "$TMP"' EXIT
+trap 'clear; exit 1' INT TERM
+
+# ---------------------------------------------------------------- defaults
+DISK=""; PARTMODE=auto; SWAP_GB=4; ROOT_PART=""; EFI_PART=""; SWAP_PART=""
+FORMAT_EFI=yes; FS=ext4; STAGE=glibc; STAGE_URL=""
+SFDISK_SCRIPT=""
+X_HOSTNAME=exherbo
+X_TZ=UTC
+X_LOCALE=en_US.UTF-8
+X_KEYMAP=us
+X_INIT=systemd
+X_INITPKG=""
+X_NET=networkd
+X_KERNEL=defconfig
+X_BOOT=grub
+X_USER=""
+X_USERPW=""
+X_ROOTPW=""
+X_EXTRA=""
+X_JOBS=$(nproc 2>/dev/null || echo 2)
+X_FEATURES="firmware sudo"
+X_GRUBDISK=""
+[ -d /sys/firmware/efi ] && X_UEFI=1 || X_UEFI=0
+PICK=""
+
+# ---------------------------------------------------------------- helpers
+die() { clear 2>/dev/null; printf 'error: %s\n' "$*" >&2; exit 1; }
+D()   { dialog --backtitle "$BT" "$@" 2>"$OUT"; }
+ans() { cat "$OUT"; }
+msg() { D --msgbox "$1" 9 66; }
+
+ensure_dialog() {
+    command -v dialog >/dev/null 2>&1 && return 0
+    printf "'dialog' is not installed. Try to install it now? [y/N] "
+    read -r a
+    case $a in y|Y) ;; *) die "install 'dialog' and run again" ;; esac
+    if   command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y dialog
+    elif command -v pacman  >/dev/null 2>&1; then pacman -Sy --noconfirm dialog
+    elif command -v dnf     >/dev/null 2>&1; then dnf install -y dialog
+    elif command -v zypper  >/dev/null 2>&1; then zypper --non-interactive install dialog
+    elif command -v apk     >/dev/null 2>&1; then apk add dialog
+    elif command -v xbps-install >/dev/null 2>&1; then xbps-install -Sy dialog
+    elif command -v emerge  >/dev/null 2>&1; then emerge dialog
+    elif command -v cave    >/dev/null 2>&1; then cave resolve -x dialog
+    else die "unknown package manager, install 'dialog' manually"; fi
+    command -v dialog >/dev/null 2>&1 || die "dialog install failed"
+}
+
+partname() { # disk, number
+    case $1 in *[0-9]) printf '%sp%s' "$1" "$2" ;; *) printf '%s%s' "$1" "$2" ;; esac
+}
+
+on_off() { case " $X_FEATURES " in *" $1 "*) echo on ;; *) echo off ;; esac; }
+
+# ---------------------------------------------------------------- welcome
+welcome() {
+    cat >"$TMP/welcome" <<'ART'
+
+   _____          _               _
+  | ____|_  _____| |__   ___ _ __| |__   ___
+  |  _| \ \/ / _ \ '_ \ / _ \ '__| '_ \ / _ \
+  | |___ >  <  __/ | | |  __/ |  | |_) | (_) |
+  |_____/_/\_\___|_| |_|\___|_|  |_.__/ \___/
+
+            .-.
+           (o o)       exherboinstall
+           | O \       a TUI installer for Exherbo Linux
+            \   \
+             `~~~'
+
+  What this does:
+    * partitions + formats a disk (or uses partitions you made)
+    * downloads and unpacks an Exherbo stage tarball
+    * configures hostname, locale, users, init, networking
+    * builds a kernel and installs a bootloader
+
+  WARNING: "auto" partitioning ERASES the whole selected disk.
+
+ART
+    D --title "Welcome" --exit-label "Continue" --textbox "$TMP/welcome" 26 70
+}
+
+# ---------------------------------------------------------------- pickers
+pick_disk() {
+    set --
+    while read -r n s m; do set -- "$@" "$n" "$s ${m:-}"; done <<EOF
+$(lsblk -dnpo NAME,SIZE,MODEL -e 7,11 2>/dev/null)
+EOF
+    [ $# -gt 0 ] || { msg "No disks found."; return 1; }
+    D --title "Target disk" --menu "Disk to ERASE and install to:" 18 72 8 "$@" || return 1
+    DISK=$(ans)
+}
+
+pick_part() { # title
+    set --
+    while read -r n s t f; do
+        [ "$t" = part ] && set -- "$@" "$n" "$s ${f:-}"
+    done <<EOF
+$(lsblk -lnpo NAME,SIZE,TYPE,FSTYPE -e 7,11 2>/dev/null)
+EOF
+    [ $# -gt 0 ] || { msg "No partitions found. Create some first (cfdisk, etc)."; return 1; }
+    D --title "$1" --menu "$1:" 18 72 8 "$@" || return 1
+    PICK=$(ans)
+}
+
+# ---------------------------------------------------------------- settings
+set_disk() {
+    D --title "Partitioning" --menu "How should the disk be set up?" 12 72 2 \
+        auto   "Wipe a whole disk and create the partitions for me" \
+        manual "Use partitions I already created" || return
+    PARTMODE=$(ans)
+    if [ "$PARTMODE" = auto ]; then
+        pick_disk || return
+        D --title "Swap" --inputbox "Swap partition size in GiB (0 = no swap):" 8 56 "$SWAP_GB" || return
+        v=$(ans)
+        case $v in ''|*[!0-9]*) msg "Please enter a whole number."; return ;; esac
+        SWAP_GB=$v
+        ROOT_PART=""; EFI_PART=""
+    else
+        DISK=""
+        pick_part "Root partition (will be FORMATTED)" || return
+        ROOT_PART=$PICK
+        EFI_PART=""
+        if [ "$X_UEFI" = 1 ]; then
+            pick_part "EFI System Partition (mounted at /boot/efi)" || return
+            EFI_PART=$PICK
+            if D --defaultno --yesno "Format the EFI partition?\n\nChoose No to keep existing boot entries (e.g. dual boot)." 9 62
+            then FORMAT_EFI=yes; else FORMAT_EFI=no; fi
+        fi
+    fi
+}
+
+set_fs() {
+    D --title "Root filesystem" --menu "Filesystem for /:" 12 60 3 \
+        ext4  "Reliable default" \
+        btrfs "Snapshots, compression" \
+        xfs   "Fast with big files" && FS=$(ans)
+}
+
+set_stage() {
+    D --title "Stage tarball" --menu "Which Exherbo stage?" 13 76 3 \
+        glibc  "x86_64 glibc + gcc (recommended)" \
+        musl   "x86_64 musl + gcc (experimental)" \
+        custom "Enter a URL yourself" || return
+    STAGE=$(ans)
+    if [ "$STAGE" = custom ]; then
+        D --title "Stage URL" --inputbox "Stage tarball URL (.tar.xz):" 8 76 "$STAGE_URL" || return
+        STAGE_URL=$(ans)
+    fi
+}
+
+set_host() {
+    D --title "Hostname" --inputbox "Hostname:" 8 50 "$X_HOSTNAME" || return
+    v=$(ans)
+    printf '%s' "$v" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$' \
+        && X_HOSTNAME=$v || msg "Invalid hostname."
+}
+
+set_locale() {
+    D --title "Time zone" --inputbox "Time zone (e.g. UTC, Europe/Berlin, Asia/Baku):" 8 60 "$X_TZ" || return
+    X_TZ=$(ans)
+    D --title "Locale" --inputbox "Locale (e.g. en_US.UTF-8, de_DE.UTF-8, tr_TR.UTF-8):" 8 66 "$X_LOCALE" || return
+    X_LOCALE=$(ans)
+    D --title "Keymap" --inputbox "Console keymap (e.g. us, de, uk, trq):" 8 60 "$X_KEYMAP" || return
+    X_KEYMAP=$(ans)
+}
+
+set_init() {
+    D --title "Init system" --menu "Pick an init system (non-systemd is experimental):" 14 76 4 \
+        systemd  "Default in Exherbo stages (most tested path)" \
+        sysvinit "Classic SysV init" \
+        runit    "Simple supervision-based init" \
+        openrc   "OpenRC dependency-based init" || return
+    X_INIT=$(ans)
+    case $X_INIT in
+        systemd)  X_INITPKG="" ;;
+        sysvinit) X_INITPKG="sysvinit" ;;
+        runit)    X_INITPKG="runit" ;;
+        openrc)   X_INITPKG="openrc" ;;
+    esac
+    [ "$X_INIT" != systemd ] && [ "$X_NET" = networkd ] && X_NET=dhcpcd
+}
+
+set_net() {
+    D --title "Networking" --menu "Network setup on the installed system:" 14 70 4 \
+        networkd       "systemd-networkd + resolved (systemd only)" \
+        networkmanager "NetworkManager" \
+        dhcpcd         "dhcpcd (simple DHCP)" \
+        none           "I'll do it myself" || return
+    v=$(ans)
+    if [ "$v" = networkd ] && [ "$X_INIT" != systemd ]; then
+        msg "systemd-networkd needs the systemd init."; return
+    fi
+    X_NET=$v
+}
+
+set_kernel() {
+    D --title "Kernel" --menu "How should the kernel be built?" 13 76 3 \
+        defconfig  "Install linux sources, use x86_64 defconfig (quick)" \
+        menuconfig "Install linux sources, configure interactively" \
+        skip       "No kernel (you must provide one yourself)" && X_KERNEL=$(ans)
+}
+
+set_boot() {
+    D --title "Bootloader" --menu "Bootloader:" 11 64 2 \
+        grub "GRUB 2 (UEFI or BIOS)" \
+        none "Don't install one" && X_BOOT=$(ans)
+}
+
+set_users() {
+    for who in root user; do
+        if [ "$who" = root ]; then label="root"; else label="the new user"; fi
+        if [ "$who" = user ]; then
+            D --title "User" --inputbox "Username for a normal account (empty = skip):" 8 64 "$X_USER" || return
+            X_USER=$(ans)
+            if [ -n "$X_USER" ] && ! printf '%s' "$X_USER" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$'; then
+                msg "Invalid username."; X_USER=""; return
+            fi
+            [ -z "$X_USER" ] && { X_USERPW=""; return; }
+        fi
+        while :; do
+            D --insecure --title "Password" --passwordbox "Password for $label:" 8 56 || return
+            p1=$(ans)
+            D --insecure --title "Password" --passwordbox "Repeat password for $label:" 8 56 || return
+            p2=$(ans)
+            if [ -z "$p1" ]; then msg "Password cannot be empty."
+            elif [ "$p1" != "$p2" ]; then msg "Passwords do not match."
+            else break; fi
+        done
+        if [ "$who" = root ]; then X_ROOTPW=$p1; else X_USERPW=$p1; fi
+    done
+}
+
+set_extras() {
+    D --title "Extras" --separate-output --checklist "Space toggles, Enter confirms:" 15 76 4 \
+        firmware "linux-firmware (Wi-Fi, GPU and other blobs)" "$(on_off firmware)" \
+        dracut   "Generate an initramfs with dracut"           "$(on_off dracut)" \
+        sudo     "sudo, with the wheel group allowed"           "$(on_off sudo)" \
+        world    "Full 'cave resolve -c world' update (SLOW)"   "$(on_off world)" || return
+    X_FEATURES=$(ans | tr '\n' ' ')
+    D --title "Extra packages" --inputbox "Extra packages to install, space separated (e.g. vim tmux htop git):" 9 76 "$X_EXTRA" || return
+    X_EXTRA=$(ans)
+    D --title "Build jobs" --inputbox "Parallel build jobs (MAKEOPTS -j):" 8 50 "$X_JOBS" || return
+    v=$(ans)
+    case $v in ''|*[!0-9]*) msg "Please enter a number." ;; *) X_JOBS=$v ;; esac
+}
+
+# ---------------------------------------------------------------- install logic
+plan_layout() { # runs in the main shell so variables survive
+    if [ "$PARTMODE" = auto ]; then
+        n=1
+        s="label: gpt\n"
+        if [ "$X_UEFI" = 1 ]; then
+            s="${s}size=512MiB, type=U\n"; EFI_PART=$(partname "$DISK" $n)
+        else
+            s="${s}size=1MiB, type=21686148-6449-6E6F-744E-656564454649\n"; EFI_PART=""
+        fi
+        n=$((n+1))
+        SWAP_PART=""
+        if [ "$SWAP_GB" -gt 0 ]; then
+            s="${s}size=${SWAP_GB}GiB, type=S\n"; SWAP_PART=$(partname "$DISK" $n); n=$((n+1))
+        fi
+        s="${s}type=L\n"
+        ROOT_PART=$(partname "$DISK" $n)
+        SFDISK_SCRIPT=$s
+        X_GRUBDISK=$DISK
+        FORMAT_EFI=yes
+    else
+        X_GRUBDISK="/dev/$(lsblk -ndo PKNAME "$ROOT_PART" 2>/dev/null)"
+    fi
+}
+
+stage_url() {
+    case $STAGE in
+        glibc)  echo "$STAGE_BASE/x86_64-pc-linux-gnu/exherbo-x86_64-pc-linux-gnu-gcc-current.tar.xz" ;;
+        musl)   echo "$STAGE_BASE/x86_64-pc-linux-musl/exherbo-x86_64-pc-linux-musl-gcc-current.tar.xz" ;;
+        custom) echo "$STAGE_URL" ;;
+    esac
+}
+
+dl() { # url dest
+    if command -v curl >/dev/null 2>&1; then curl -fL --retry 3 -sS -o "$2" "$1"
+    else wget -q -O "$2" "$1"; fi
+}
+
+run() { # title cmd...
+    t=$1; shift
+    echo 1 >"$TMP/rc"
+    { "$@" 2>&1; echo $? >"$TMP/rc"; } | tee -a "$LOG" |
+        dialog --backtitle "$BT" --title "$t" --progressbox 24 100
+    rc=$(cat "$TMP/rc" 2>/dev/null)
+    if [ "${rc:-1}" -ne 0 ]; then
+        if D --yesno "Step failed: $t\n\nShow the log?" 8 60; then
+            D --title "Log" --textbox "$LOG" 26 100
+        fi
+        return 1
+    fi
+}
+
+prepare_disks() {
+    umount -R "$TARGET" 2>/dev/null
+    if [ "$PARTMODE" = auto ]; then
+        echo "== Partitioning $DISK"
+        wipefs -af "$DISK" || return 1
+        printf '%b' "$SFDISK_SCRIPT" | sfdisk --wipe always --wipe-partitions always "$DISK" || return 1
+        udevadm settle 2>/dev/null; partprobe "$DISK" 2>/dev/null; sleep 2
+    fi
+    if [ -n "$EFI_PART" ] && [ "$FORMAT_EFI" = yes ]; then
+        echo "== Formatting EFI partition $EFI_PART"
+        if command -v mkfs.vfat >/dev/null 2>&1; then mkfs.vfat -F32 "$EFI_PART"; else mkfs.fat -F32 "$EFI_PART"; fi || return 1
+    fi
+    if [ -n "$SWAP_PART" ]; then
+        echo "== Creating swap $SWAP_PART"
+        mkswap "$SWAP_PART" || return 1
+    fi
+    echo "== Creating $FS on $ROOT_PART"
+    case $FS in
+        ext4)  mkfs.ext4 -F "$ROOT_PART" ;;
+        btrfs) mkfs.btrfs -f "$ROOT_PART" ;;
+        xfs)   mkfs.xfs -f "$ROOT_PART" ;;
+    esac || return 1
+    mkdir -p "$TARGET"
+    mount "$ROOT_PART" "$TARGET" || return 1
+    if [ -n "$EFI_PART" ]; then
+        mkdir -p "$TARGET/boot/efi"
+        mount "$EFI_PART" "$TARGET/boot/efi" || return 1
+    fi
+    echo "== Disks ready"
+}
+
+fetch_stage() {
+    url=$(stage_url)
+    f=$TARGET/stage.tar.xz
+    echo "Downloading $url"
+    dl "$url" "$f" || { echo "download failed"; return 1; }
+    if dl "$url.sha256sum" "$TMP/sum" 2>/dev/null && [ -s "$TMP/sum" ]; then
+        want=$(awk '{print $1; exit}' "$TMP/sum")
+        got=$(sha256sum "$f" | awk '{print $1}')
+        if [ "$want" = "$got" ]; then echo "checksum OK"; else echo "checksum MISMATCH"; return 1; fi
+    else
+        echo "no checksum file found, skipping verification"
+    fi
+}
+
+extract_stage() {
+    echo "Extracting stage (this takes a minute)..."
+    tar xJpf "$TARGET/stage.tar.xz" -C "$TARGET" --numeric-owner || return 1
+    rm -f "$TARGET/stage.tar.xz"
+    echo "Done."
+}
+
+write_fstab() {
+    uuid() { blkid -s UUID -o value "$1"; }
+    case $FS in ext4) pass=1 ;; *) pass=0 ;; esac
+    {
+        echo "# <fs> <mountpoint> <type> <opts> <dump> <pass>"
+        echo "UUID=$(uuid "$ROOT_PART") / $FS defaults,noatime 0 $pass"
+        [ -n "$EFI_PART" ]  && echo "UUID=$(uuid "$EFI_PART") /boot/efi vfat umask=0077 0 2"
+        [ -n "$SWAP_PART" ] && echo "UUID=$(uuid "$SWAP_PART") none swap sw 0 0"
+    } >"$TARGET/etc/fstab"
+    echo "fstab written:"; cat "$TARGET/etc/fstab"
+}
+
+prep_chroot() {
+    mkdir -p "$TARGET/proc" "$TARGET/sys" "$TARGET/dev"
+    mount -t proc proc "$TARGET/proc" || return 1
+    mount --rbind /sys "$TARGET/sys" && mount --make-rslave "$TARGET/sys" || return 1
+    mount --rbind /dev "$TARGET/dev" && mount --make-rslave "$TARGET/dev" || return 1
+    rm -f "$TARGET/etc/resolv.conf"
+    cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf" || return 1
+    write_fstab
+}
+
+write_conf() {
+    f=$TARGET/root/exi.conf
+    : >"$f"; chmod 600 "$f"
+    for v in X_HOSTNAME X_TZ X_LOCALE X_KEYMAP X_INIT X_INITPKG X_NET X_KERNEL X_BOOT \
+             X_USER X_USERPW X_ROOTPW X_EXTRA X_JOBS X_FEATURES X_UEFI X_GRUBDISK; do
+        eval "val=\${$v}"
+        esc=$(printf '%s' "$val" | sed "s/'/'\\\\''/g")
+        printf "%s='%s'\n" "$v" "$esc" >>"$f"
+    done
+}
+
+write_chroot_script() {
+    cat >"$TARGET/root/exi.sh" <<'CHROOT_EOF'
+#!/bin/bash
+# generated by exherboinstall; runs inside the new system
+. /etc/profile
+. /root/exi.conf
+set -u
+
+say()  { printf '\n==> %s\n' "$*"; }
+warn() { printf '\n!! WARNING: %s\n' "$*"; }
+has()  { case " $X_FEATURES " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# try each candidate spec, install the first that exists
+try_pkg() {
+    local p
+    for p in "$@"; do
+        if cave print-best-version "$p" >/dev/null 2>&1; then
+            say "Installing $p"
+            cave resolve -x "$p" && return 0
+            warn "cave could not install $p"
+            return 1
+        fi
+    done
+    warn "no package found for: $*"
+    return 1
+}
+
+ksrc() {
+    local d=/usr/src/linux
+    [ -d "$d" ] || d=$(ls -d /usr/src/linux-* 2>/dev/null | sort -V | tail -n1)
+    printf '%s' "$d"
+}
+
+case $1 in
+base)
+    say "Syncing package repositories (this takes a while)"
+    cave sync || { echo "cave sync failed"; exit 1; }
+
+    say "Basic system configuration"
+    echo "$X_HOSTNAME" > /etc/hostname
+    printf '127.0.0.1 localhost\n::1 localhost\n127.0.1.1 %s\n' "$X_HOSTNAME" > /etc/hosts
+    if [ -e "/usr/share/zoneinfo/$X_TZ" ]; then
+        ln -sf "/usr/share/zoneinfo/$X_TZ" /etc/localtime
+    else
+        warn "time zone $X_TZ not found, leaving default"
+    fi
+    mkdir -p /etc/env.d
+    printf 'LANG=%s\n' "$X_LOCALE" > /etc/env.d/99locale
+    printf 'LANG=%s\n' "$X_LOCALE" > /etc/locale.conf
+    printf 'KEYMAP=%s\n' "$X_KEYMAP" > /etc/vconsole.conf
+    localedef -i "${X_LOCALE%%.*}" -f "${X_LOCALE#*.}" "$X_LOCALE" 2>/dev/null || warn "localedef failed for $X_LOCALE"
+    eclectic env update >/dev/null 2>&1 || true
+
+    say "Paludis configuration"
+    mkdir -p /etc/paludis
+    echo "MAKEOPTS=\"-j$X_JOBS\"" >> /etc/paludis/bashrc
+    if [ "$X_BOOT" = grub ]; then
+        if [ "$X_UEFI" = 1 ]; then echo 'sys-boot/grub:2 platform: efi-64' >> /etc/paludis/options.conf
+        else echo 'sys-boot/grub:2 platform: pc' >> /etc/paludis/options.conf; fi
+    fi
+
+    say "Accounts"
+    echo "root:$X_ROOTPW" | chpasswd || warn "could not set root password"
+    if [ -n "$X_USER" ]; then
+        useradd -m -s /bin/bash "$X_USER" || warn "useradd failed"
+        echo "$X_USER:$X_USERPW" | chpasswd || warn "could not set user password"
+        for g in wheel audio video input; do
+            getent group "$g" >/dev/null && usermod -aG "$g" "$X_USER"
+        done
+    fi
+
+    say "Init system: $X_INIT"
+    if [ "$X_INIT" != systemd ]; then
+        warn "non-systemd init is experimental on Exherbo; check 'cave show $X_INITPKG' for needed options"
+        try_pkg "$X_INITPKG" || true
+    fi
+
+    say "Networking: $X_NET"
+    case $X_NET in
+        networkd)
+            mkdir -p /etc/systemd/network
+            printf '[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/20-wired.network
+            systemctl enable systemd-networkd systemd-resolved 2>&1 || warn "could not enable networkd"
+            ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+            ;;
+        networkmanager)
+            try_pkg NetworkManager net-apps/NetworkManager &&
+                { [ "$X_INIT" = systemd ] && systemctl enable NetworkManager; } || true
+            ;;
+        dhcpcd)
+            try_pkg dhcpcd net-misc/dhcpcd &&
+                { [ "$X_INIT" = systemd ] && systemctl enable dhcpcd; } || true
+            ;;
+    esac
+    ;;
+
+kprep)
+    say "Kernel build dependencies"
+    for p in bc flex bison elfutils openssl kmod; do try_pkg "$p" || true; done
+    [ "$X_KERNEL" = menuconfig ] && { try_pkg ncurses || true; }
+    say "Kernel sources"
+    try_pkg sys-kernel/linux-stable sys-kernel/linux linux-stable || exit 1
+    d=$(ksrc)
+    [ -d "$d" ] || { echo "kernel sources not found in /usr/src"; exit 1; }
+    cd "$d" || exit 1
+    make defconfig || exit 1
+    ;;
+
+kmenu)
+    cd "$(ksrc)" || exit 1
+    make menuconfig
+    ;;
+
+kbuild)
+    d=$(ksrc)
+    cd "$d" || exit 1
+    say "Building kernel in $d (this takes a while)"
+    make -j"$X_JOBS" || exit 1
+    make modules_install || exit 1
+    make install || exit 1
+    if has dracut; then
+        try_pkg dracut && dracut --force --kver "$(ls /lib/modules | sort -V | tail -n1)" \
+            || warn "dracut step failed"
+    fi
+    ;;
+
+boot)
+    [ "$X_BOOT" = grub ] || exit 0
+    try_pkg sys-boot/grub:2 grub || exit 1
+    gi=$(command -v grub-install || command -v grub2-install)
+    gm=$(command -v grub-mkconfig || command -v grub2-mkconfig)
+    [ -n "$gi" ] && [ -n "$gm" ] || { echo "grub tools not found after install"; exit 1; }
+    if [ "$X_UEFI" = 1 ]; then
+        try_pkg efibootmgr || true
+        "$gi" --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Exherbo || exit 1
+    else
+        "$gi" --target=i386-pc "$X_GRUBDISK" || exit 1
+    fi
+    mkdir -p /boot/grub
+    "$gm" -o /boot/grub/grub.cfg || exit 1
+    ;;
+
+extras)
+    has firmware && { try_pkg sys-kernel/linux-firmware linux-firmware || true; }
+    if has sudo && try_pkg app-admin/sudo sudo; then
+        mkdir -p /etc/sudoers.d
+        echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
+        chmod 440 /etc/sudoers.d/10-wheel
+    fi
+    for p in $X_EXTRA; do try_pkg "$p" || true; done
+    if has world; then
+        say "Updating world"
+        cave resolve -cx world || warn "world update had problems"
+    fi
+    ;;
+esac
+CHROOT_EOF
+    chmod 700 "$TARGET/root/exi.sh"
+}
+
+chroot_exec() { # stage [term]
+    env -i TERM="${2:-dumb}" SHELL=/bin/bash HOME=/root \
+        "$CHROOT_BIN" "$TARGET" /bin/bash /root/exi.sh "$1"
+}
+
+# ---------------------------------------------------------------- summary + install
+ready() {
+    if [ "$PARTMODE" = auto ] && [ -z "$DISK" ]; then msg "Pick a disk first (Disk & partitions)."; return 1; fi
+    if [ "$PARTMODE" = manual ] && [ -z "$ROOT_PART" ]; then msg "Pick your partitions first."; return 1; fi
+    if [ "$STAGE" = custom ] && [ -z "$STAGE_URL" ]; then msg "Set the custom stage URL."; return 1; fi
+    if [ -z "$X_ROOTPW" ]; then msg "Set the root password (Users & passwords)."; return 1; fi
+    for t in lsblk blkid tar xz chroot mount umount sha256sum awk; do
+        command -v "$t" >/dev/null 2>&1 || { msg "Missing tool in live system: $t"; return 1; }
+    done
+    if [ "$PARTMODE" = auto ]; then command -v sfdisk >/dev/null 2>&1 || { msg "Missing tool: sfdisk"; return 1; }; fi
+    command -v "mkfs.$FS" >/dev/null 2>&1 || { msg "Missing tool: mkfs.$FS"; return 1; }
+    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || { msg "Need curl or wget."; return 1; }
+    return 0
+}
+
+confirm_install() {
+    ready || return 1
+    plan_layout
+    if [ "$X_UEFI" = 1 ]; then bootmode="UEFI"; else bootmode="BIOS (legacy)"; fi
+    {
+        echo "  INSTALL SUMMARY"
+        echo "  ---------------"
+        if [ "$PARTMODE" = auto ]; then
+            echo "  Disk        : $DISK   (ENTIRE DISK WILL BE ERASED)"
+            echo "  Swap        : ${SWAP_GB} GiB"
+        fi
+        echo "  Root        : $ROOT_PART  ($FS, will be formatted)"
+        [ -n "$EFI_PART" ] && echo "  EFI         : $EFI_PART  (format: $FORMAT_EFI)"
+        echo "  Boot mode   : $bootmode"
+        echo "  Stage       : $STAGE  $(stage_url)"
+        echo "  Hostname    : $X_HOSTNAME"
+        echo "  Time zone   : $X_TZ"
+        echo "  Locale      : $X_LOCALE   keymap: $X_KEYMAP"
+        echo "  Init        : $X_INIT"
+        echo "  Network     : $X_NET"
+        echo "  Kernel      : $X_KERNEL"
+        echo "  Bootloader  : $X_BOOT"
+        echo "  User        : ${X_USER:-<none>}"
+        echo "  Features    : $X_FEATURES"
+        echo "  Extra pkgs  : ${X_EXTRA:-<none>}"
+        echo "  Jobs        : $X_JOBS"
+    } >"$TMP/summary"
+    D --title "Review" --exit-label "Continue" --textbox "$TMP/summary" 24 90 || return 1
+    D --defaultno --title "Last chance" --yesno "Start the installation now?\n\nThis will destroy data on the target." 9 60
+}
+
+do_install() {
+    : >"$LOG"
+    CHROOT_BIN=$(command -v chroot)
+    run "1/8  Partitioning & formatting" prepare_disks        || return 1
+    run "2/8  Downloading stage tarball" fetch_stage          || return 1
+    run "3/8  Extracting stage"          extract_stage        || return 1
+    run "4/8  Preparing chroot"          prep_chroot          || return 1
+    write_conf; write_chroot_script
+    run "5/8  Configuring base system"   chroot_exec base     || return 1
+    if [ "$X_KERNEL" != skip ]; then
+        run "6/8  Kernel sources & deps" chroot_exec kprep    || return 1
+        if [ "$X_KERNEL" = menuconfig ]; then
+            clear
+            chroot_exec kmenu "${TERM:-linux}"
+        fi
+        run "6/8  Building kernel"       chroot_exec kbuild   || return 1
+    fi
+    run "7/8  Bootloader"                chroot_exec boot     || return 1
+    run "8/8  Extras"                    chroot_exec extras   || return 1
+    rm -f "$TARGET/root/exi.conf" "$TARGET/root/exi.sh"
+    return 0
+}
+
+finish() {
+    if grep -q 'WARNING' "$LOG" 2>/dev/null; then
+        grep -A1 'WARNING' "$LOG" | grep -v '^--$' >"$TMP/warn"
+        D --title "Finished with warnings" --exit-label "OK" --textbox "$TMP/warn" 20 90
+    fi
+    umount -R "$TARGET" 2>/dev/null
+    if D --title "Done" --yesno "Exherbo is installed.\n\nLog: $LOG\n\nReboot now? (remove the install media)" 10 60; then
+        clear; reboot
+    fi
+}
+
+# ---------------------------------------------------------------- main menu
+main_menu() {
+    LAST=disk
+    while :; do
+        if [ "$PARTMODE" = auto ]; then dsum="auto: ${DISK:-<not set>}, swap ${SWAP_GB}G"
+        else dsum="manual: ${ROOT_PART:-<not set>}"; fi
+        D --title "Main menu" --cancel-label "Quit" --default-item "$LAST" \
+          --menu "Configure everything, then choose  >> INSTALL <<   (boot mode: $([ "$X_UEFI" = 1 ] && echo UEFI || echo BIOS))" 24 84 14 \
+            disk    "Disk & partitions  [$dsum]" \
+            fs      "Root filesystem    [$FS]" \
+            stage   "Stage tarball      [$STAGE]" \
+            host    "Hostname           [$X_HOSTNAME]" \
+            locale  "Time/locale/keymap [$X_TZ, $X_LOCALE, $X_KEYMAP]" \
+            init    "Init system        [$X_INIT]" \
+            net     "Networking         [$X_NET]" \
+            kernel  "Kernel             [$X_KERNEL]" \
+            boot    "Bootloader         [$X_BOOT]" \
+            users   "Users & passwords  [root$([ -n "$X_USER" ] && echo ", $X_USER")]" \
+            extras  "Extras & packages  [$X_FEATURES]" \
+            install ">> INSTALL <<" \
+            quit    "Quit"
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            D --yesno "Quit the installer?" 6 40 && return
+            continue
+        fi
+        LAST=$(ans)
+        case $LAST in
+            disk)    set_disk ;;
+            fs)      set_fs ;;
+            stage)   set_stage ;;
+            host)    set_host ;;
+            locale)  set_locale ;;
+            init)    set_init ;;
+            net)     set_net ;;
+            kernel)  set_kernel ;;
+            boot)    set_boot ;;
+            users)   set_users ;;
+            extras)  set_extras ;;
+            install)
+                if confirm_install; then
+                    if do_install; then finish; return
+                    else msg "Installation stopped. Log: $LOG\n\nTo clean up: umount -R $TARGET"; fi
+                fi
+                ;;
+            quit)    D --yesno "Quit the installer?" 6 40 && return ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------- go
+[ "$(id -u)" -eq 0 ] || die "run as root"
+ensure_dialog
+welcome
+main_menu
+clear
+echo "exherboinstall: bye."
