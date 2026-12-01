@@ -50,7 +50,7 @@ A text-based (TUI) installer for [Exherbo Linux](https://www.exherbolinux.org/),
 Download the script, read it, then run it:
 
 ```sh
-git clone https://github.com/YOUR_USERNAME/exherboinstall.git
+git clone https://github.com/exherbokerim-beep/exherboinstall.git
 cd exherboinstall
 less exherboinstall        # read it first, it wipes disks
 chmod +x exherboinstall
